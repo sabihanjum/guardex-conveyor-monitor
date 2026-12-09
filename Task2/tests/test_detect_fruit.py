@@ -35,3 +35,12 @@ def test_splits_touching_instances():
 
     assert len(detections) == 2
     assert all(d.label == "Apple" for d in detections)
+
+
+def test_rejects_elongated_color_region_without_padding_artifacts():
+    image = np.full((300, 360, 3), (205, 205, 205), dtype=np.uint8)
+    cv2.rectangle(image, (80, 130), (280, 165), (20, 25, 220), -1)
+
+    _, detections = detect_instances(image)
+
+    assert detections == []

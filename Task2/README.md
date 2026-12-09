@@ -2,6 +2,8 @@
 
 This folder contains a no-training, no-pretrained-model OpenCV approach. It uses HSV color ranges to propose apple/orange pixels, morphology to suppress small speckles and close minor gaps, and distance-transform peaks plus watershed to split touching fruit. Region area, aspect ratio, circularity, and the dominant fruit color decide whether a region is a match. Each accepted instance receives a box and label in the output image.
 
+Images wider or taller than 1600 pixels are downscaled for processing; reported boxes are mapped back to the original image size.
+
 ## Run on your photo
 
 Take a clear, well-lit photo with 4-5 red apples and 4-5 oranges, preferably against a plain contrasting background with small gaps between items. Save it as `fruit_photo.jpg`, then run from the project root:

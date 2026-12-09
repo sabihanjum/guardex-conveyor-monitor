@@ -38,28 +38,33 @@ def _clean_mask(mask: np.ndarray) -> np.ndarray:
     )
 
 
-def _component_seeds(mask: np.ndarray) -> list[tuple[int, int]]:
+def _component_seeds(
+    mask: np.ndarray, min_component_area: int
+) -> list[tuple[int, int, int]]:
     count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
-    seeds: list[tuple[int, int]] = []
+    seeds: list[tuple[int, int, int]] = []
     for component_id in range(1, count):
         x, y, width, height, area = stats[component_id]
-        if area < 180:
+        if area < min_component_area:
             continue
         component = (labels[y : y + height, x : x + width] == component_id).astype(
             np.uint8
         )
-        distance = cv2.distanceTransform(component, cv2.DIST_L2, 5)
+        padded = cv2.copyMakeBorder(
+            component, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0
+        )
+        distance = cv2.distanceTransform(padded, cv2.DIST_L2, 5)
         max_distance = float(distance.max())
         if max_distance < 5:
             continue
-        neighborhood = max(5, int(round(max_distance * 0.7)) | 1)
+        neighborhood = min(101, max(5, int(round(max_distance * 0.7)) | 1))
         local_max = cv2.dilate(
             distance, np.ones((neighborhood, neighborhood), dtype=np.uint8)
         )
         peak_mask = (
             (distance >= local_max - 1e-3)
             & (distance >= max_distance * 0.52)
-            & (component > 0)
+            & (padded > 0)
         ).astype(np.uint8)
         peak_count, peak_labels, _, peak_centroids = (
             cv2.connectedComponentsWithStats(peak_mask, 8)
@@ -82,9 +87,14 @@ def _component_seeds(mask: np.ndarray) -> list[tuple[int, int]]:
                 kept.append((radius, px, py))
         if not kept:
             max_y, max_x = np.unravel_index(np.argmax(distance), distance.shape)
-            seeds.append((x + int(max_x), y + int(max_y)))
+            seeds.append(
+                (x + int(max_x) - 1, y + int(max_y) - 1, component_id)
+            )
         else:
-            seeds.extend((x + px, y + py) for _, px, py in kept)
+            seeds.extend(
+                (x + px - 1, y + py - 1, component_id)
+                for _, px, py in kept
+            )
     return seeds
 
 
@@ -93,25 +103,43 @@ def detect_instances(
 ) -> tuple[np.ndarray, list[Detection]]:
     if image is None or image.ndim != 3 or image.shape[2] != 3:
         raise ValueError("Expected a non-empty BGR color image")
+    output_image = image
+    original_height, original_width = image.shape[:2]
+    scale = min(1.0, 1600.0 / max(original_height, original_width))
+    if scale < 1.0:
+        image = cv2.resize(
+            image,
+            (round(original_width * scale), round(original_height * scale)),
+            interpolation=cv2.INTER_AREA,
+        )
     height, width = image.shape[:2]
     red_mask, orange_mask = _color_masks(image)
     fruit_mask = _clean_mask(cv2.bitwise_or(red_mask, orange_mask))
     minimum_area = min_area if min_area is not None else max(180, int(height * width * 0.0007))
-
-    seeds = _component_seeds(fruit_mask)
+    seeds = _component_seeds(fruit_mask, minimum_area)
     if not seeds:
         return image.copy(), []
+    _, component_labels = cv2.connectedComponents(fruit_mask, 8)
 
     markers = np.ones((height, width), dtype=np.int32)
     markers[fruit_mask > 0] = 0
     seed_radius = max(2, int(round(min(height, width) * 0.006)))
-    for marker_id, (x, y) in enumerate(seeds, start=2):
+    seed_counts: dict[int, int] = {}
+    for _, _, component_id in seeds:
+        seed_counts[component_id] = seed_counts.get(component_id, 0) + 1
+    for marker_id, (x, y, _) in enumerate(seeds, start=2):
         cv2.circle(markers, (x, y), seed_radius, marker_id, thickness=-1)
 
     cv2.watershed(image.copy(), markers)
     detections: list[Detection] = []
     for marker_id in range(2, len(seeds) + 2):
-        region = ((markers == marker_id) & (fruit_mask > 0)).astype(np.uint8) * 255
+        component_id = seeds[marker_id - 2][2]
+        if seed_counts[component_id] == 1:
+            region = (component_labels == component_id).astype(np.uint8) * 255
+        else:
+            region = (
+                (markers == marker_id) & (component_labels == component_id)
+            ).astype(np.uint8) * 255
         area = int(cv2.countNonZero(region))
         if area < minimum_area:
             continue
@@ -123,9 +151,13 @@ def detect_instances(
         contour = max(contours, key=cv2.contourArea)
         x, y, box_width, box_height = cv2.boundingRect(contour)
         aspect = box_width / max(box_height, 1)
-        perimeter = cv2.arcLength(contour, True)
+        hull = cv2.convexHull(contour)
+        perimeter = cv2.arcLength(hull, True)
+        hull_area = cv2.contourArea(hull)
         circularity = (
-            4.0 * math.pi * area / (perimeter * perimeter) if perimeter > 0 else 0
+            4.0 * math.pi * hull_area / (perimeter * perimeter)
+            if perimeter > 0
+            else 0
         )
         if not 0.4 <= aspect <= 2.5 or circularity < 0.2:
             continue
@@ -144,8 +176,24 @@ def detect_instances(
             Detection(label, (x, y, box_width, box_height), center, area)
         )
 
+    scale_x = original_width / width
+    scale_y = original_height / height
+    detections = [
+        Detection(
+            detection.label,
+            (
+                round(detection.bbox[0] * scale_x),
+                round(detection.bbox[1] * scale_y),
+                round(detection.bbox[2] * scale_x),
+                round(detection.bbox[3] * scale_y),
+            ),
+            (detection.center[0] * scale_x, detection.center[1] * scale_y),
+            round(detection.area * scale_x * scale_y),
+        )
+        for detection in detections
+    ]
     detections.sort(key=lambda item: (item.center[1], item.center[0]))
-    annotated = image.copy()
+    annotated = output_image.copy()
     for index, detection in enumerate(detections, start=1):
         x, y, box_width, box_height = detection.bbox
         color = (40, 220, 40) if detection.label == "Apple" else (0, 165, 255)
