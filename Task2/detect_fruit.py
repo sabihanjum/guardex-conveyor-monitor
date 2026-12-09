@@ -20,13 +20,16 @@ class Detection:
     area: int
 
 
-def _color_masks(image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _color_masks(
+    image: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     hue, saturation, value = cv2.split(hsv)
     vivid = (saturation >= 55) & (value >= 35)
-    red = (((hue <= 9) | (hue >= 170)) & vivid).astype(np.uint8) * 255
-    orange = ((hue >= 10) & (hue <= 28) & vivid).astype(np.uint8) * 255
-    return red, orange
+    red = (((hue <= 12) | (hue >= 170)) & vivid).astype(np.uint8) * 255
+    orange = ((hue >= 13) & (hue <= 28) & vivid).astype(np.uint8) * 255
+    green = ((hue >= 29) & (hue <= 90) & vivid).astype(np.uint8) * 255
+    return red, orange, green
 
 
 def _clean_mask(mask: np.ndarray) -> np.ndarray:
@@ -103,6 +106,7 @@ def _circle_detections(
     fruit_mask: np.ndarray,
     red_mask: np.ndarray,
     orange_mask: np.ndarray,
+    green_mask: np.ndarray,
     component_labels: np.ndarray,
 ) -> tuple[list[Detection], set[int]]:
     height, width = image.shape[:2]
@@ -158,7 +162,10 @@ def _circle_detections(
         orange_pixels = np.count_nonzero(
             (orange_mask[y1:y2, x1:x2] > 0) & disk
         )
-        label = "Apple" if red_pixels >= orange_pixels else "Orange"
+        green_pixels = np.count_nonzero(
+            (green_mask[y1:y2, x1:x2] > 0) & disk
+        )
+        label = "Apple" if red_pixels + green_pixels >= orange_pixels else "Orange"
         bbox = (
             max(0, center_x - radius),
             max(0, center_y - radius),
@@ -177,8 +184,52 @@ def _circle_detections(
     detections = []
     circle_components = set()
     for component_id, proposals in candidates.items():
-        if len(proposals) >= 3:
-            detections.extend(proposals)
+        proposals.sort(key=lambda proposal: proposal.area, reverse=True)
+        kept: list[Detection] = []
+        for proposal in proposals:
+            proposal_radius = math.sqrt(proposal.area / math.pi)
+            duplicate_index = next(
+                (
+                    index
+                    for index, existing in enumerate(kept)
+                    if math.dist(proposal.center, existing.center)
+                    < 1.3
+                    * min(
+                        proposal_radius,
+                        math.sqrt(existing.area / math.pi),
+                    )
+                ),
+                None,
+            )
+            if duplicate_index is not None:
+                existing = kept[duplicate_index]
+                x1 = min(existing.bbox[0], proposal.bbox[0])
+                y1 = min(existing.bbox[1], proposal.bbox[1])
+                x2 = max(
+                    existing.bbox[0] + existing.bbox[2],
+                    proposal.bbox[0] + proposal.bbox[2],
+                )
+                y2 = max(
+                    existing.bbox[1] + existing.bbox[3],
+                    proposal.bbox[1] + proposal.bbox[3],
+                )
+                total_area = existing.area + proposal.area
+                center = (
+                    (existing.center[0] * existing.area + proposal.center[0] * proposal.area)
+                    / total_area,
+                    (existing.center[1] * existing.area + proposal.center[1] * proposal.area)
+                    / total_area,
+                )
+                kept[duplicate_index] = Detection(
+                    existing.label,
+                    (x1, y1, x2 - x1, y2 - y1),
+                    center,
+                    total_area,
+                )
+                continue
+            kept.append(proposal)
+        if len(kept) >= 3:
+            detections.extend(kept)
             circle_components.add(component_id)
     return detections, circle_components
 
@@ -198,13 +249,15 @@ def detect_instances(
             interpolation=cv2.INTER_AREA,
         )
     height, width = image.shape[:2]
-    red_mask, orange_mask = _color_masks(image)
-    fruit_mask = _clean_mask(cv2.bitwise_or(red_mask, orange_mask))
+    red_mask, orange_mask, green_mask = _color_masks(image)
+    fruit_mask = _clean_mask(
+        cv2.bitwise_or(cv2.bitwise_or(red_mask, orange_mask), green_mask)
+    )
     minimum_area = min_area if min_area is not None else max(180, int(height * width * 0.0007))
     seeds = _component_seeds(fruit_mask, minimum_area)
     _, component_labels = cv2.connectedComponents(fruit_mask, 8)
     circle_detections, circle_components = _circle_detections(
-        image, fruit_mask, red_mask, orange_mask, component_labels
+        image, fruit_mask, red_mask, orange_mask, green_mask, component_labels
     )
     detections: list[Detection] = circle_detections
     seeds = [seed for seed in seeds if seed[2] not in circle_components]
@@ -252,8 +305,9 @@ def detect_instances(
             continue
 
         red_pixels = cv2.countNonZero(cv2.bitwise_and(region, red_mask))
+        green_pixels = cv2.countNonZero(cv2.bitwise_and(region, green_mask))
         orange_pixels = cv2.countNonZero(cv2.bitwise_and(region, orange_mask))
-        label = "Apple" if red_pixels >= orange_pixels else "Orange"
+        label = "Apple" if red_pixels + green_pixels >= orange_pixels else "Orange"
         moments = cv2.moments(region)
         if moments["m00"] == 0:
             continue

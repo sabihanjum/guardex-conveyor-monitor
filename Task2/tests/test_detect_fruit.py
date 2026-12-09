@@ -26,6 +26,16 @@ def test_finds_and_labels_ten_color_separated_instances():
     assert sum(d.label == "Orange" for d in detections) == 5
 
 
+def test_classifies_green_fruit_as_apple():
+    image = np.full((300, 360, 3), (205, 205, 205), dtype=np.uint8)
+    cv2.circle(image, (180, 150), 55, (55, 170, 80), -1)
+
+    _, detections = detect_instances(image)
+
+    assert len(detections) == 1
+    assert detections[0].label == "Apple"
+
+
 def test_splits_touching_instances():
     image = np.full((300, 360, 3), (205, 205, 205), dtype=np.uint8)
     cv2.circle(image, (135, 150), 46, (20, 25, 220), -1)

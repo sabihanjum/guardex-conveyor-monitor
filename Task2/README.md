@@ -1,6 +1,6 @@
 # Task 2: classical fruit instance detection
 
-This folder contains a no-training, no-pretrained-model OpenCV approach. It uses HSV color ranges to propose apple/orange pixels and morphology to suppress speckles and close minor gaps. It checks classic Hough-circle proposals against the color mask for groups of round objects; distance-transform peaks plus watershed are the fallback for splitting connected regions. Region area, aspect ratio, circularity, and the dominant fruit color decide whether a region is a match. Each accepted instance receives a box and label in the output image.
+This folder contains a no-training, no-pretrained-model OpenCV approach. It uses HSV color ranges to propose red/green apples and oranges, then morphology to suppress speckles and close minor gaps. It checks classic Hough-circle proposals against the color mask for groups of round objects, merging duplicate circle proposals; distance-transform peaks plus watershed are the fallback for splitting connected regions. Region area, aspect ratio, circularity, and the dominant fruit color decide whether a region is a match. Each accepted instance receives a box and label in the output image.
 
 Images wider or taller than 1600 pixels are downscaled for processing; reported boxes are mapped back to the original image size.
 
