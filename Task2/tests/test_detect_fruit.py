@@ -37,6 +37,18 @@ def test_splits_touching_instances():
     assert all(d.label == "Apple" for d in detections)
 
 
+def test_finds_five_touching_oranges_with_circle_proposals():
+    image = np.full((418, 626, 3), (250, 250, 250), dtype=np.uint8)
+    centers = [(210, 120), (360, 120), (135, 280), (285, 280), (435, 280)]
+    for center in centers:
+        cv2.circle(image, center, 78, (0, 145, 245), -1)
+
+    _, detections = detect_instances(image)
+
+    assert len(detections) == 5
+    assert all(d.label == "Orange" for d in detections)
+
+
 def test_rejects_elongated_color_region_without_padding_artifacts():
     image = np.full((300, 360, 3), (205, 205, 205), dtype=np.uint8)
     cv2.rectangle(image, (80, 130), (280, 165), (20, 25, 220), -1)

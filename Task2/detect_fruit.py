@@ -98,6 +98,91 @@ def _component_seeds(
     return seeds
 
 
+def _circle_detections(
+    image: np.ndarray,
+    fruit_mask: np.ndarray,
+    red_mask: np.ndarray,
+    orange_mask: np.ndarray,
+    component_labels: np.ndarray,
+) -> tuple[list[Detection], set[int]]:
+    height, width = image.shape[:2]
+    min_dimension = min(height, width)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blur_size = max(5, int(round(min_dimension * 0.02)) | 1)
+    gray = cv2.medianBlur(gray, blur_size)
+    circles = cv2.HoughCircles(
+        gray,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=max(20, min_dimension * 0.16),
+        param1=100,
+        param2=30,
+        minRadius=max(8, int(min_dimension * 0.08)),
+        maxRadius=max(9, int(min_dimension * 0.25)),
+    )
+    if circles is None:
+        return [], set()
+
+    candidates: dict[int, list[Detection]] = {}
+    for circle_x, circle_y, radius in circles[0]:
+        center_x, center_y, radius = (
+            int(round(circle_x)),
+            int(round(circle_y)),
+            int(round(radius)),
+        )
+        x1, x2 = max(0, center_x - radius), min(width, center_x + radius + 1)
+        y1, y2 = max(0, center_y - radius), min(height, center_y + radius + 1)
+        yy, xx = np.ogrid[y1:y2, x1:x2]
+        disk = (xx - center_x) ** 2 + (yy - center_y) ** 2 <= radius**2
+        disk_area = int(np.count_nonzero(disk))
+        if disk_area == 0:
+            continue
+        local_fruit = (fruit_mask[y1:y2, x1:x2] > 0) & disk
+        if np.count_nonzero(local_fruit) / disk_area < 0.45:
+            continue
+
+        component_id = int(component_labels[center_y, center_x])
+        if component_id == 0:
+            patch = component_labels[
+                max(0, center_y - 4) : min(height, center_y + 5),
+                max(0, center_x - 4) : min(width, center_x + 5),
+            ]
+            component_ids, counts = np.unique(patch[patch > 0], return_counts=True)
+            if not len(component_ids):
+                continue
+            component_id = int(component_ids[int(np.argmax(counts))])
+
+        red_pixels = np.count_nonzero(
+            (red_mask[y1:y2, x1:x2] > 0) & disk
+        )
+        orange_pixels = np.count_nonzero(
+            (orange_mask[y1:y2, x1:x2] > 0) & disk
+        )
+        label = "Apple" if red_pixels >= orange_pixels else "Orange"
+        bbox = (
+            max(0, center_x - radius),
+            max(0, center_y - radius),
+            min(width, center_x + radius) - max(0, center_x - radius),
+            min(height, center_y + radius) - max(0, center_y - radius),
+        )
+        candidates.setdefault(component_id, []).append(
+            Detection(
+                label,
+                bbox,
+                (float(center_x), float(center_y)),
+                disk_area,
+            )
+        )
+
+    detections = []
+    circle_components = set()
+    for component_id, proposals in candidates.items():
+        if len(proposals) >= 3:
+            detections.extend(proposals)
+            circle_components.add(component_id)
+    return detections, circle_components
+
+
 def detect_instances(
     image: np.ndarray, min_area: int | None = None
 ) -> tuple[np.ndarray, list[Detection]]:
@@ -117,9 +202,14 @@ def detect_instances(
     fruit_mask = _clean_mask(cv2.bitwise_or(red_mask, orange_mask))
     minimum_area = min_area if min_area is not None else max(180, int(height * width * 0.0007))
     seeds = _component_seeds(fruit_mask, minimum_area)
-    if not seeds:
-        return image.copy(), []
     _, component_labels = cv2.connectedComponents(fruit_mask, 8)
+    circle_detections, circle_components = _circle_detections(
+        image, fruit_mask, red_mask, orange_mask, component_labels
+    )
+    detections: list[Detection] = circle_detections
+    seeds = [seed for seed in seeds if seed[2] not in circle_components]
+    if not seeds and not detections:
+        return output_image.copy(), []
 
     markers = np.ones((height, width), dtype=np.int32)
     markers[fruit_mask > 0] = 0
@@ -131,7 +221,6 @@ def detect_instances(
         cv2.circle(markers, (x, y), seed_radius, marker_id, thickness=-1)
 
     cv2.watershed(image.copy(), markers)
-    detections: list[Detection] = []
     for marker_id in range(2, len(seeds) + 2):
         component_id = seeds[marker_id - 2][2]
         if seed_counts[component_id] == 1:
